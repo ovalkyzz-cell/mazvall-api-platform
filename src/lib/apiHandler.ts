@@ -76,7 +76,7 @@ function extractOpenAIAnswer(raw: string): string {
   return '';
 }
 
-async function callPollinationsAI(prompt: string): Promise<{ ok: boolean; data?: any; error?: string }> {
+async function callPollinationsAI(prompt: string, system?: string, temperature?: number): Promise<{ ok: boolean; data?: any; error?: string }> {
   const headers = {
     'User-Agent': AI_USER_AGENT,
     Referer: 'https://mazval.zone.id/',
@@ -111,7 +111,11 @@ async function callPollinationsAI(prompt: string): Promise<{ ok: boolean; data?:
           body: viaPost
             ? JSON.stringify({
                 model: 'openai',
-                messages: [{ role: 'user', content: prompt }],
+                messages: [
+                  ...(system ? [{ role: 'system', content: system }] : []),
+                  { role: 'user', content: prompt },
+                ],
+                ...(temperature !== undefined ? { temperature } : {}),
                 stream: false,
                 private: true,
               })
@@ -169,7 +173,7 @@ const APILLMFREE_TIMEOUT_MS = 15_000;
 
 type AiAnswer = { ok: boolean; answer?: string; error?: string };
 
-async function callApillmfree(prompt: string): Promise<AiAnswer> {
+async function callApillmfree(prompt: string, system?: string, temperature?: number): Promise<AiAnswer> {
   try {
     const res = await fetch(APILLMFREE_URL, {
       method: 'POST',
@@ -180,7 +184,11 @@ async function callApillmfree(prompt: string): Promise<AiAnswer> {
       },
       body: JSON.stringify({
         model: 'free-ai',
-        messages: [{ role: 'user', content: prompt }],
+        messages: [
+          ...(system ? [{ role: 'system', content: system }] : []),
+          { role: 'user', content: prompt },
+        ],
+        ...(temperature !== undefined ? { temperature } : {}),
         stream: false,
       }),
       signal: AbortSignal.timeout(APILLMFREE_TIMEOUT_MS),
@@ -214,8 +222,9 @@ const AI_CACHE = new Map<string, { at: number; answer: string }>();
 const AI_CACHE_TTL_MS = 10 * 60 * 1000;
 const AI_CACHE_MAX = 300;
 
-function aiCacheKey(prompt: string): string {
-  return prompt.replace(/\s+/g, ' ').trim().toLowerCase().slice(0, 4000);
+function aiCacheKey(prompt: string, system?: string, temperature?: number): string {
+  const base = prompt.replace(/\s+/g, ' ').trim().toLowerCase().slice(0, 4000);
+  return `${system ? system.replace(/\s+/g, ' ').trim().toLowerCase().slice(0, 500) : ''}|${temperature ?? ''}|${base}`;
 }
 
 function rememberAiAnswer(key: string, answer: string): void {
@@ -227,8 +236,9 @@ function rememberAiAnswer(key: string, answer: string): void {
   }
 }
 
-async function callAI(prompt: string): Promise<AiAnswer> {
-  const key = aiCacheKey(prompt);
+async function callAI(prompt: string, opts: { system?: string; temperature?: number } = {}): Promise<AiAnswer> {
+  const { system, temperature } = opts;
+  const key = aiCacheKey(prompt, system, temperature);
   const cached = AI_CACHE.get(key);
   if (cached && Date.now() - cached.at < AI_CACHE_TTL_MS) {
     // perbarui posisi supaya entri paling lama tersingkir lebih dulu
@@ -239,14 +249,14 @@ async function callAI(prompt: string): Promise<AiAnswer> {
 
   const errors: string[] = [];
 
-  const primary = await callApillmfree(prompt);
+  const primary = await callApillmfree(prompt, system, temperature);
   if (primary.ok && primary.answer) {
     rememberAiAnswer(key, primary.answer);
     return primary;
   }
   errors.push(String(primary.error || 'apillmfree gagal'));
 
-  const fallback = await callPollinationsAI(prompt);
+  const fallback = await callPollinationsAI(prompt, system, temperature);
   if (fallback.ok && fallback.data?.result) {
     rememberAiAnswer(key, fallback.data.result);
     return { ok: true, answer: fallback.data.result };
@@ -257,8 +267,8 @@ async function callAI(prompt: string): Promise<AiAnswer> {
 }
 
 // dipakai rute /api/mimo/chat dan seluruh endpoint /api/ai/*
-export async function aiChat(prompt: string): Promise<AiAnswer> {
-  return callAI(prompt);
+export async function aiChat(prompt: string, opts: { system?: string; temperature?: number } = {}): Promise<AiAnswer> {
+  return callAI(prompt, opts);
 }
 
 // Endpoint gambar harus mengembalikan URL gambar hasil generate — jawaban teks
@@ -282,7 +292,25 @@ const VISION_AI_ENDPOINTS = new Set([
 
 // param yang dipakai dokumentasi untuk isi prompt (dulu "text" dan "message"
 // tidak terbaca sehingga prompt kosong dan balasannya sampah/HTML)
-const PROMPT_KEYS = ['prompt', 'q', 'query', 'text', 'message', 'content', 'kata', 'kalimat'];
+const PROMPT_KEYS = ['prompt', 'q', 'query', 'text', 'message', 'content', 'kata', 'kalimat', 'question'];
+
+// dokumentasi /docs menjanjikan system & temperature — dulu diabaikan begitu saja
+const SYSTEM_KEYS = ['system', 'promptSystem', 'system_prompt'];
+
+function extractSystem(params: URLSearchParams): string {
+  for (const key of SYSTEM_KEYS) {
+    const value = (params.get(key) || '').trim();
+    if (value) return value;
+  }
+  return '';
+}
+
+function extractTemperature(params: URLSearchParams): number | undefined {
+  const raw = (params.get('temperature') || '').trim();
+  if (!raw) return undefined;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 && n <= 2 ? n : undefined;
+}
 
 function extractPrompt(params: URLSearchParams): string {
   const parts: string[] = [];
@@ -420,6 +448,8 @@ export function createApiHandler(servicePath: string) {
       const params = new URLSearchParams(req.nextUrl.searchParams);
       const rawPrompt = extractPrompt(params);
       const inputUrl = (params.get('url') || '').trim();
+      const systemPrompt = extractSystem(params);
+      const temperature = extractTemperature(params);
 
       if (endpoint.startsWith('/api/ai/')) {
         const hasAnyParam = [...req.nextUrl.searchParams.keys()].some(k => k !== 'apikey');
@@ -474,7 +504,7 @@ export function createApiHandler(servicePath: string) {
 
         // upstream lama (api-faa.my.id) sudah mati (Cloudflare 403) dan hanya
         // menambah latensi, jadi AI langsung ke penyedia sendiri di bawah.
-        const pollResult = await callAI(finalPrompt);
+        const pollResult = await callAI(finalPrompt, { system: systemPrompt || undefined, temperature });
         if (pollResult.ok && pollResult.answer) {
           await logApiUsage(auth.keyId, auth.user.userId, endpoint, 'GET', 200, req.headers.get('x-forwarded-for') || undefined);
           return NextResponse.json({ status: true, creator: 'mazval', result: pollResult.answer, endpoint }, {
